@@ -202,18 +202,23 @@ public final class AccessWatcher: @unchecked Sendable {
 
     private func changed(_ paths: [String]) {
         let paths = paths.filter { !ChangeStream.isBookkeeping($0) }
-        guard paths.contains(where: { path in roots.contains { covers($0.path, path) } }) else { return }
-        // The news can come before the next look. An app still writing is then
-        // named, instead of being reported as one nobody saw.
+        // Changes arrive a little late; an app seen writing explains them.
+        func unexplained() -> [(watch: WatchedFolder, files: [String])] {
+            roots.compactMap { root in
+                let here = Set(paths.filter { covers(root.path, $0) })
+                let explained = Date().timeIntervalSince(lastWriter[root.watch.id] ?? .distantPast) <= 4
+                return here.isEmpty || explained ? nil : (root.watch, here.sorted())
+            }
+        }
+        guard !unexplained().isEmpty else { return }
+        // The news can also come before the next look. An app still writing is
+        // then named, instead of being reported as one nobody saw.
         look()
         let now = Date()
-        for root in roots {
-            let here = Set(paths.filter { covers(root.path, $0) })
-            // Changes arrive about a second late; an app seen writing explains them.
-            guard !here.isEmpty, now.timeIntervalSince(lastWriter[root.watch.id] ?? .distantPast) > 4 else { continue }
+        for (watch, files) in unexplained() {
             lastAlarm = now
             schedule(every: Self.busy)
-            report(AccessEvent(watchID: root.watch.id, app: .unseen, access: .write, files: here.sorted(), date: now))
+            report(AccessEvent(watchID: watch.id, app: .unseen, access: .write, files: files, date: now))
         }
     }
 
