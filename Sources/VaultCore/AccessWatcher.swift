@@ -95,7 +95,9 @@ final class ChangeStream {
 /// whether it opened it to read or to write. It can miss an app that is done in
 /// a blink, even with thousands of small files, and it can't see other users' processes or the system's own.
 public final class AccessWatcher: @unchecked Sendable {
-    /// Seconds between looks: at rest, and for a while after something was seen.
+    /// Seconds between looks: at rest, and for a while after an app did something
+    /// it isn't allowed to. Allowed apps and the system's own don't quicken it:
+    /// a drive somebody works from all day would otherwise cost 17% of a core.
     /// Looking oftener was measured: at 0.05 it used 10% of a core and caught
     /// hardly more of the quick ones.
     static let calm = 0.5, busy = 0.1, staysBusyFor = 10.0
@@ -105,22 +107,24 @@ public final class AccessWatcher: @unchecked Sendable {
     private let identifier = AppIdentifier()
 
     // Used on `queue` only.
-    private var roots: [(id: UUID, path: String)] = []
+    private var roots: [(watch: WatchedFolder, path: String)] = []
     private var scanner = OpenFileScanner()
     private var before: Set<OpenFile> = []
     private var timer: (any DispatchSourceTimer)?
     private var interval = 0.0
-    private var lastSeen = Date.distantPast
+    private var lastAlarm = Date.distantPast
     private var lastWriter: [UUID: Date] = [:]
     private var changes: ChangeStream?
 
     public init(report: @escaping @Sendable (AccessEvent) -> Void) { self.report = report }
 
-    /// The folders to watch, where they are now. An empty list stops everything.
-    public func watch(_ folders: [(id: UUID, path: String)]) {
+    /// The folders to watch with their rules, and where they are now. An empty
+    /// list stops everything.
+    public func watch(_ folders: [(watch: WatchedFolder, path: String)]) {
         queue.async { [self] in
-            guard folders.map(\.id) != roots.map(\.id) || folders.map(\.path) != roots.map(\.path) else { return }
+            let same = folders.map(\.watch.id) == roots.map(\.watch.id) && folders.map(\.path) == roots.map(\.path)
             roots = folders
+            guard !same else { return }   // only the rules changed
             before = []
             interval = 0
             changes?.stop()
@@ -153,33 +157,40 @@ public final class AccessWatcher: @unchecked Sendable {
         let new = open.subtracting(before)
         before = open
         for root in roots where open.contains(where: { $0.access.contains(.write) && covers(root.path, $0.path) }) {
-            lastWriter[root.id] = now
+            lastWriter[root.watch.id] = now
         }
-        if !new.isEmpty {
-            lastSeen = now
-            tell(new, now)
-        }
-        schedule(every: now.timeIntervalSince(lastSeen) < Self.staysBusyFor ? Self.busy : Self.calm)
+        if !new.isEmpty, tell(new, now) { lastAlarm = now }
+        schedule(every: now.timeIntervalSince(lastAlarm) < Self.staysBusyFor ? Self.busy : Self.calm)
     }
 
     private struct Visit: Hashable { let watch: UUID; let found: AppIdentifier.Found }
 
-    private func tell(_ files: Set<OpenFile>, _ now: Date) {
+    /// Reports who opened what. True when any of it isn't allowed.
+    private func tell(_ files: Set<OpenFile>, _ now: Date) -> Bool {
         var visits: [Visit: (pids: Set<Int32>, access: AccessSet, files: Set<String>)] = [:]
         for file in files {
             // Gone before it could be named: still worth knowing about.
             let found = identifier.identify(file.process) ?? AppIdentifier.Found(app: .unseen, tool: nil)
             for root in roots where covers(root.path, file.path) {
-                visits[Visit(watch: root.id, found: found), default: ([], [], [])].pids.insert(file.process.pid)
-                visits[Visit(watch: root.id, found: found)]?.access.formUnion(file.access)
-                visits[Visit(watch: root.id, found: found)]?.files.insert(file.path)
+                visits[Visit(watch: root.watch.id, found: found), default: ([], [], [])].pids.insert(file.process.pid)
+                visits[Visit(watch: root.watch.id, found: found)]?.access.formUnion(file.access)
+                visits[Visit(watch: root.watch.id, found: found)]?.files.insert(file.path)
             }
         }
+        var alarm = false
         for (visit, seen) in visits {
+            if let watch = roots.first(where: { $0.watch.id == visit.watch })?.watch {
+                let verdict = WatchEngine.verdict(watch, app: visit.found.app, tool: visit.found.tool, access: seen.access)
+                if verdict != .allowed && verdict != .system { alarm = true }
+            }
             report(AccessEvent(watchID: visit.watch, app: visit.found.app, tool: visit.found.tool,
                                pids: seen.pids.sorted(), access: seen.access, files: seen.files.sorted(), date: now))
         }
+        return alarm
     }
+
+    /// For tests: whether it is looking at the quick pace.
+    var isBusy: Bool { queue.sync { interval == Self.busy } }
 
     private func changed(_ paths: [String]) {
         let now = Date()
@@ -187,10 +198,10 @@ public final class AccessWatcher: @unchecked Sendable {
         for root in roots {
             let here = Set(paths.filter { covers(root.path, $0) })
             // Changes arrive about a second late; an app seen writing explains them.
-            guard !here.isEmpty, now.timeIntervalSince(lastWriter[root.id] ?? .distantPast) > 4 else { continue }
-            lastSeen = now
+            guard !here.isEmpty, now.timeIntervalSince(lastWriter[root.watch.id] ?? .distantPast) > 4 else { continue }
+            lastAlarm = now
             schedule(every: Self.busy)
-            report(AccessEvent(watchID: root.id, app: .unseen, access: .write, files: here.sorted(), date: now))
+            report(AccessEvent(watchID: root.watch.id, app: .unseen, access: .write, files: here.sorted(), date: now))
         }
     }
 

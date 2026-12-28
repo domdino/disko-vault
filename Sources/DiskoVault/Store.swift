@@ -341,7 +341,7 @@ final class VaultStore: ObservableObject {
             }.value
             guard watches == config.watches else { return }   // a newer change has its own turn
             watchPaths = paths
-            watcher?.watch(watches.filter(\.enabled).compactMap { watch in paths[watch.id].map { (watch.id, $0) } })
+            watcher?.watch(watches.filter(\.enabled).compactMap { watch in paths[watch.id].map { (watch, $0) } })
         }
     }
 

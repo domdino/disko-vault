@@ -36,13 +36,13 @@ Apps are recognized by their code signature, so a program that borrows another's
 
 Please read this before you rely on it.
 
-- **Quick visits.** Disko Vault looks at the list of open files twice a second, and ten times a second once something is going on. An app that spends a second or more in the folder is caught: syncing, uploading, copying, indexing. A program that reads a few thousand small files in a twentieth of a second was missed every time we tried it.
+- **Quick visits.** Disko Vault looks at the list of open files twice a second, and ten times a second once an app does something you haven't allowed. An app that spends a second or more in the folder is caught: syncing, uploading, copying, indexing. A program that reads a few thousand small files in a twentieth of a second was missed every time we tried it.
 - **The first read.** An app is noticed after it has opened a file. Pausing it stops the rest, not that one.
 - **System services and other users' apps.** macOS doesn't show their open files to an ordinary app. If one of them changes a file, you see the change with no name beside it. If it only reads, you see nothing.
 
 Stopping an app *before* it reads takes Apple's Endpoint Security entitlement, which Apple grants to developers one at a time. If you need that, look at [Santa](https://github.com/northpolesec/santa) or [ClearanceKit](https://github.com/craigjbass/clearancekit).
 
-What it costs, measured on an M5 Max with 1,300 processes running: about 5% of one processor core while a watched folder is quiet, and about 17% while apps keep opening files in it. Memory stays around 20 MB: it didn't grow over 6,000 looks and 112,000 opened files, and macOS's `leaks` tool found none. With nothing to watch it does nothing.
+What it costs, measured on an M5 Max with 1,300 processes running: about 5% of one processor core, also while an app you've allowed works in the folder all day. It goes up to about 17% for a few seconds after an app does something you haven't allowed, because it then looks more often. Memory stays around 20 MB: it didn't grow over 6,000 looks and 112,000 opened files, and macOS's `leaks` tool found none. With nothing to watch it does nothing.
 
 ## How safe is it?
 

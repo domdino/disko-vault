@@ -141,7 +141,7 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
     private func watching(_ folder: URL) -> (AccessWatcher, Heard, UUID) {
         let heard = Heard(), id = UUID()
         let watcher = AccessWatcher { heard.add($0) }
-        watcher.watch([(id, FolderRules.canonical(folder.path))])
+        watcher.watch([(WatchedFolder(id: id, name: "w", path: folder.path), FolderRules.canonical(folder.path))])
         usleep(600_000)
         return (watcher, heard, id)
     }
@@ -161,6 +161,34 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
         #expect(heard.all.allSatisfy { $0.watchID == id && !$0.files.contains { $0.contains("/w2/") } })
         // The writer was seen, so its change is not reported a second time as nobody's.
         #expect(!heard.all.contains { $0.app.isUnseen })
+    }
+
+    /// An allowed app may open files all day at the slow pace. The quick one is
+    /// for an app that has no rule, or breaks the one it has.
+    @Test func onlyAnAppThatIsNotAllowedQuickensThePace() throws {
+        let scratch = try Scratch()
+        let folder = try scratch.folder("p", files: ["a.txt": "x"])
+        let path = FolderRules.canonical(folder.path)
+        let reader = try python("import sys,time\nwhile True:\n  f=open(sys.argv[1]); time.sleep(.6); f.close(); time.sleep(.6)", path + "/a.txt")
+        defer { reader.terminate() }
+        usleep(400_000)
+        let process = try #require(Processes.reference(reader.processIdentifier))
+        let app = try #require(AppIdentifier().identify(process)?.app)
+        var watch = WatchedFolder(name: "p", path: path)
+        watch.setRule(.readOnly, for: app)
+
+        let heard = Heard()
+        let watcher = AccessWatcher { heard.add($0) }
+        defer { watcher.watch([]) }
+        watcher.watch([(watch, path)])
+        #expect(heard.wait(6) { $0.count >= 2 })
+        #expect(!watcher.isBusy)
+
+        watch.setRule(.writeOnly, for: app)
+        watcher.watch([(watch, path)])
+        let before = heard.all.count
+        #expect(heard.wait(6) { $0.count > before + 1 })
+        #expect(watcher.isBusy)
     }
 
     /// A program going through a folder of small files, as a harvester does.
