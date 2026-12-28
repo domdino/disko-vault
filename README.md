@@ -42,7 +42,7 @@ Please read this before you rely on it.
 
 Stopping an app *before* it reads takes Apple's Endpoint Security entitlement, which Apple grants to developers one at a time. If you need that, look at [Santa](https://github.com/northpolesec/santa) or [ClearanceKit](https://github.com/craigjbass/clearancekit).
 
-While a folder is watched, Disko Vault uses about 5% of one processor core (measured on an M5 Max with 1,300 processes running). With nothing to watch it does nothing.
+What it costs, measured on an M5 Max with 1,300 processes running: about 5% of one processor core while a watched folder is quiet, and about 17% while apps keep opening files in it. Memory stays around 20 MB: it didn't grow over 6,000 looks and 112,000 opened files, and macOS's `leaks` tool found none. With nothing to watch it does nothing.
 
 ## How safe is it?
 
