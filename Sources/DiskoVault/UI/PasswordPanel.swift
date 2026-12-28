@@ -48,22 +48,32 @@ final class KeyablePanel: NSPanel {
     override var canBecomeKey: Bool { true }
 
     static func floating(_ view: some View) -> KeyablePanel {
+        let panel = make(view)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        return panel
+    }
+
+    static func make(_ view: some View) -> KeyablePanel {
         // Room around the card for its shadow, which the window would cut off.
         let hosting = NSHostingView(rootView: view.preferredColorScheme(.dark).padding(48))
         let panel = KeyablePanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
-                                 styleMask: [.borderless], backing: .buffered, defer: false)
+                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.isMovableByWindowBackground = true
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
         panel.level = .floating
+        // The app being asked about is in front, and macOS decides whether Disko
+        // Vault may be: the panel shows and takes typing either way. A panel hides
+        // with its app unless told not to, and nobody would then be asked.
+        panel.hidesOnDeactivate = false
+        panel.canHide = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.contentView = hosting
         panel.isReleasedWhenClosed = false
         panel.center()
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
         return panel
     }
 }
@@ -72,21 +82,43 @@ final class KeyablePanel: NSPanel {
 @MainActor
 final class PasswordPanelController {
     static let shared = PasswordPanelController()
+    private let open: (PasswordPanelView) -> KeyablePanel
     private var panel: KeyablePanel?
-    private var waiting: [(PanelRequest, (Bool) -> Void)] = []
+    private var showing: UUID?
+    private var waiting: [(id: UUID, request: PanelRequest, completion: (Bool) -> Void)] = []
 
-    func present(_ request: PanelRequest, completion: @escaping (Bool) -> Void) {
-        waiting.append((request, completion))
+    init(open: @escaping (PasswordPanelView) -> KeyablePanel = { .floating($0) }) { self.open = open }
+
+    @discardableResult
+    func present(_ request: PanelRequest, completion: @escaping (Bool) -> Void) -> UUID {
+        let id = UUID()
+        waiting.append((id, request, completion))
         next()
+        return id
+    }
+
+    /// Nothing is left to ask: the app it was about has gone. A panel left open
+    /// would keep every later one from showing.
+    func dismiss(_ id: UUID) {
+        waiting.removeAll { $0.id == id }
+        guard showing == id else { return }
+        close()
+        next()
+    }
+
+    private func close() {
+        panel?.orderOut(nil)
+        panel = nil
+        showing = nil
     }
 
     private func next() {
         guard panel == nil, !waiting.isEmpty else { return }
-        let (request, completion) = waiting.removeFirst()
-        panel = .floating(PasswordPanelView(request: request) { [weak self] granted in
-            guard let self, panel != nil else { return }
-            panel?.orderOut(nil)
-            panel = nil
+        let (id, request, completion) = waiting.removeFirst()
+        showing = id
+        panel = open(PasswordPanelView(request: request) { [weak self] granted in
+            guard let self, showing == id else { return }
+            close()
             completion(granted)
             next()
         })

@@ -17,13 +17,14 @@ final class AppLockMonitor {
     /// An app opened this shortly before Disko Vault was opened by the same login.
     private static let sameLogin: TimeInterval = 120
 
-    var onChallenge: ((NSRunningApplication, @escaping (Bool) -> Void) -> Void)?
+    /// Asks for the password. What it returns takes the question back.
+    var onChallenge: ((NSRunningApplication, @escaping (Bool) -> Void) -> () -> Void)?
 
     private let pauses: PauseKeeper
     private var locked: Set<String> = []
     /// Per process, not per app: a second copy of a locked app asks again.
     private var granted: Set<pid_t> = []
-    private var asking: Set<pid_t> = []
+    private var asking: [pid_t: () -> Void] = [:]
     private var observers: [any NSObjectProtocol] = []
 
     init(pauses: PauseKeeper) { self.pauses = pauses }
@@ -41,8 +42,7 @@ final class AppLockMonitor {
         }
         observe(NSWorkspace.didLaunchApplicationNotification) { [weak self] in self?.launched($0) }
         observe(NSWorkspace.didTerminateApplicationNotification) { [weak self] in
-            self?.granted.remove($0.processIdentifier)
-            self?.asking.remove($0.processIdentifier)
+            self?.ended($0.processIdentifier)
         }
         // At login, a locked app can be up before Disko Vault is.
         for app in NSWorkspace.shared.runningApplications {
@@ -50,15 +50,23 @@ final class AppLockMonitor {
         }
     }
 
+    /// Quit or force quit, perhaps while the question was still up.
+    func ended(_ pid: pid_t) {
+        granted.remove(pid)
+        guard let takeBack = asking.removeValue(forKey: pid) else { return }
+        pauses.resume(pid)
+        takeBack()
+    }
+
     private func launched(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
         guard pid > 0, let id = app.bundleIdentifier, locked.contains(id),
-              !granted.contains(pid), !asking.contains(pid), let onChallenge else { return }
-        asking.insert(pid)
+              !granted.contains(pid), asking[pid] == nil, let onChallenge else { return }
+        asking[pid] = {}
         app.hide()
         pauses.pause(pid)
-        onChallenge(app) { [self] allowed in
-            asking.remove(pid)
+        let takeBack = onChallenge(app) { [self] allowed in
+            asking[pid] = nil
             pauses.resume(pid)
             if allowed {
                 granted.insert(pid)
@@ -69,5 +77,6 @@ final class AppLockMonitor {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { if !app.isTerminated { app.forceTerminate() } }
             }
         }
+        if asking[pid] != nil { asking[pid] = takeBack }
     }
 }

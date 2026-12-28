@@ -87,7 +87,10 @@ final class VaultStore: ObservableObject {
     func start() {
         isLive = true
         pauses.recover()
-        monitor.onChallenge = { [weak self] app, done in self?.challenge(app, done) ?? done(false) }
+        monitor.onChallenge = { [weak self] app, done in
+            guard let self else { done(false); return {} }
+            return challenge(app, done)
+        }
         applyLocks()
         monitor.start()
 
@@ -156,14 +159,15 @@ final class VaultStore: ObservableObject {
         }
     }
 
-    private func challenge(_ app: NSRunningApplication, _ done: @escaping (Bool) -> Void) {
+    private func challenge(_ app: NSRunningApplication, _ done: @escaping (Bool) -> Void) -> () -> Void {
         let name = app.localizedName ?? "This app"
-        ask(icon: app.icon, title: name, subtitle: "\(name) is locked.\nEnter its password to open it.", button: "Open",
+        return ask(icon: app.icon, title: name, subtitle: "\(name) is locked.\nEnter its password to open it.", button: "Open",
             bundleID: app.bundleIdentifier ?? "", reason: "open \(name)", done)
     }
 
+    @discardableResult
     private func ask(icon: NSImage?, title: String, subtitle: String, button: String, bundleID: String, reason: String,
-                     _ done: @escaping (Bool) -> Void) {
+                     _ done: @escaping (Bool) -> Void) -> () -> Void {
         var request = PanelRequest(icon: icon, title: title, subtitle: subtitle, button: button) { password in
             let right = await Task.detached { SecretStore.verifyAppPassword(bundleID: bundleID, password: password) }.value
             return right ? nil : PanelFailure.wrong
@@ -171,7 +175,8 @@ final class VaultStore: ObservableObject {
         if config.settings.biometricsEnabled {
             request.biometric = { await Biometrics.authenticate(reason: reason) }
         }
-        PasswordPanelController.shared.present(request, completion: done)
+        let id = PasswordPanelController.shared.present(request, completion: done)
+        return { PasswordPanelController.shared.dismiss(id) }
     }
 
     // MARK: Vaults
