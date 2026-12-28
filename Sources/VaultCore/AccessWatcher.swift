@@ -9,32 +9,107 @@ struct OpenFile: Hashable {
 }
 
 /// Reads the kernel's list of open files, for processes this user may look at.
-/// About 7 ms for a thousand processes.
+///
+/// Opening a file takes processor time. So a process that has used none since the
+/// last look holds what it held then, and isn't asked again: most of them, most of
+/// the time. That pays for looking closer at the few that were busy. A program
+/// racing through small files has none open at most moments, and one glance would
+/// miss it four times out of five.
 struct OpenFileScanner {
+    /// Processor time used, and when the process started: another process under
+    /// the same number is another process.
+    private struct Usage: Equatable { let started: UInt64, time: UInt64 }
+    private struct Known { let usage: Usage?, files: [OpenFile] }
+
+    /// The busiest processes that get the closer look, and how many times.
+    private static let suspects = 8, glances = 25
+    /// Ask everybody again now and then, whatever the clock says.
+    private static let fullEvery = 60
+
     private var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: 1024)
+    private var known: [Int32: Known] = [:]
+    private var knownRoots: [String] = []
+    private var looks = 0
+    private var lastLook: UInt64 = 0
 
     mutating func scan(roots: [String]) -> Set<OpenFile> {
-        var found: Set<OpenFile> = []
-        let stride = MemoryLayout<proc_fdinfo>.stride
+        let now = mach_absolute_time(), first = lastLook == 0
+        // A twentieth of one core since the last look.
+        let busy = (now - lastLook) / 20
+        lastLook = now
+        looks += 1
+        let askAll = roots != knownRoots || looks % Self.fullEvery == 0
+        knownRoots = roots
+
+        var found: Set<OpenFile> = [], next: [Int32: Known] = [:]
+        var suspects: [(pid: Int32, spent: UInt64, held: Set<Int32>)] = []
         let mine = getpid()
         for pid in Processes.all() where pid != mine {
-            var size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
-            if Int(size) >= descriptors.count * stride {
-                // It filled the buffer, so there may be more.
-                let needed = Int(proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)) / stride
-                descriptors = Array(repeating: proc_fdinfo(), count: max(needed, descriptors.count) + 256)
-                size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
+            // Read before its files: what it does in between shows the next time.
+            let usage = Self.usage(pid), old = known[pid]
+            if !askAll, let usage, let old, old.usage == usage {
+                found.formUnion(old.files)
+                next[pid] = old
+                continue
             }
-            guard size > 0 else { continue }
-            var process: ProcessRef?
-            for descriptor in descriptors.prefix(Int(size) / stride) where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
-                guard let (path, access) = Self.file(pid, descriptor.proc_fd),
-                      roots.contains(where: { path == $0 || FolderRules.isInside(path, root: $0) }) else { continue }
-                if process == nil { process = Processes.reference(pid) ?? ProcessRef(pid: pid, started: 0) }
-                found.insert(OpenFile(process: process!, path: path, access: access))
+            var held: Set<Int32> = []
+            let files = open(pid, roots: roots, except: [], held: &held)
+            found.formUnion(files)
+            next[pid] = Known(usage: usage, files: files)
+            guard !first, files.isEmpty, let usage else { continue }
+            let before = old?.usage?.started == usage.started ? old?.usage?.time ?? 0 : 0
+            if usage.time - min(before, usage.time) > busy { suspects.append((pid, usage.time - before, held)) }
+        }
+        known = next
+        found.formUnion(lookCloser(suspects, roots: roots))
+        return found
+    }
+
+    private mutating func lookCloser(_ all: [(pid: Int32, spent: UInt64, held: Set<Int32>)], roots: [String]) -> Set<OpenFile> {
+        var found: Set<OpenFile> = []
+        var left = Array(all.sorted { $0.spent > $1.spent }.prefix(Self.suspects))
+        for _ in 0..<Self.glances where !left.isEmpty {
+            usleep(100)   // so the glances fall on different moments of its work
+            left.removeAll { suspect in
+                // What it holds all along was read already. New ones are what matters.
+                var held: Set<Int32> = []
+                let files = open(suspect.pid, roots: roots, except: suspect.held, held: &held)
+                found.formUnion(files)
+                return !files.isEmpty
             }
         }
         return found
+    }
+
+    /// The files under the roots that a process has open.
+    private mutating func open(_ pid: Int32, roots: [String], except: Set<Int32>, held: inout Set<Int32>) -> [OpenFile] {
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
+        if Int(size) >= descriptors.count * stride {
+            // It filled the buffer, so there may be more.
+            let needed = Int(proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)) / stride
+            descriptors = Array(repeating: proc_fdinfo(), count: max(needed, descriptors.count) + 256)
+            size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
+        }
+        guard size > 0 else { return [] }
+        var files: [OpenFile] = [], process: ProcessRef?
+        for descriptor in descriptors.prefix(Int(size) / stride) where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+            guard !except.contains(descriptor.proc_fd) else { continue }
+            held.insert(descriptor.proc_fd)
+            guard let (path, access) = Self.file(pid, descriptor.proc_fd),
+                  roots.contains(where: { path == $0 || FolderRules.isInside(path, root: $0) }) else { continue }
+            if process == nil { process = Processes.reference(pid) ?? ProcessRef(pid: pid, started: 0) }
+            files.append(OpenFile(process: process!, path: path, access: access))
+        }
+        return files
+    }
+
+    private static func usage(_ pid: Int32) -> Usage? {
+        var info = rusage_info_v0()
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V0, $0) }
+        }
+        return result == 0 ? Usage(started: info.ri_proc_start_abstime, time: info.ri_user_time + info.ri_system_time) : nil
     }
 
     private static func file(_ pid: Int32, _ descriptor: Int32) -> (String, AccessSet)? {

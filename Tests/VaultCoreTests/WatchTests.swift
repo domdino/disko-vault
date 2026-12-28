@@ -151,6 +151,18 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
     return process
 }
 
+/// The same, and back once it says it has begun: starting Python can take
+/// seconds on a slow Mac, and that isn't what is being timed.
+private func begun(_ code: String, _ arguments: String...) throws -> Process {
+    let process = Process(), pipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    process.arguments = ["-I", "-c", code] + arguments
+    process.standardOutput = pipe
+    try process.run()
+    _ = pipe.fileHandleForReading.availableData
+    return process
+}
+
 /// Other processes really opening files, seen by the real watcher.
 @Suite(.serialized) struct WatcherTests {
     private func watching(_ folder: URL) -> (AccessWatcher, Heard, UUID) {
@@ -166,11 +178,11 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
         let folder = try scratch.folder("w", files: ["in.txt": "x"]), beside = try scratch.folder("w2", files: ["in.txt": "x"])
         let (watcher, heard, id) = watching(folder)
         defer { watcher.watch([]) }
-        let reader = try python("import sys,time; f=open(sys.argv[1]); g=open(sys.argv[2]); time.sleep(2)",
+        let reader = try begun("import sys,time; f=open(sys.argv[1]); g=open(sys.argv[2]); print('go',flush=True); time.sleep(2)",
                                 folder.path + "/in.txt", beside.path + "/in.txt")
         #expect(heard.wait(3) { $0.contains { $0.access == .read && $0.pids == [reader.processIdentifier] } })
         reader.waitUntilExit()
-        let writer = try python("import sys,time; f=open(sys.argv[1],'w'); time.sleep(2)", folder.path + "/out.txt")
+        let writer = try begun("import sys,time; f=open(sys.argv[1],'w'); print('go',flush=True); time.sleep(2)", folder.path + "/out.txt")
         #expect(heard.wait(3) { $0.contains { $0.access == .write && $0.pids == [writer.processIdentifier] } })
         writer.waitUntilExit()
         #expect(heard.all.allSatisfy { $0.watchID == id && !$0.files.contains { $0.contains("/w2/") } })
@@ -193,6 +205,29 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
             #expect(heard.all.contains { !$0.app.isUnseen && $0.access == .write })
             #expect(!heard.all.contains { $0.app.isUnseen })
         }
+    }
+
+    /// Idle processes aren't asked twice. What they hold must not be lost by it,
+    /// nor kept once they are gone, and another folder is a new question.
+    @Test func anIdleProcessIsStillKnownToHoldItsFile() throws {
+        let scratch = try Scratch()
+        let one = FolderRules.canonical(try scratch.folder("one", files: ["a": "x"]).path)
+        let two = FolderRules.canonical(try scratch.folder("two", files: ["b": "x"]).path)
+        let holder = try begun("import sys,time; f=open(sys.argv[1]); g=open(sys.argv[2]); print('go',flush=True); time.sleep(60)", one + "/a", two + "/b")
+        defer { if holder.isRunning { holder.terminate() } }
+        func held(_ found: Set<OpenFile>) -> Set<String> { Set(found.filter { $0.process.pid == holder.processIdentifier }.map(\.path)) }
+        var scanner = OpenFileScanner()
+        for _ in 0..<70 { #expect(held(scanner.scan(roots: [one])) == [one + "/a"]) }
+        #expect(held(scanner.scan(roots: [two])) == [two + "/b"])
+        #expect(held(scanner.scan(roots: [one, two])).count == 2)
+        // Waking up for one more file is enough to be asked again.
+        let late = try begun("import sys,time; print('go',flush=True); time.sleep(1); f=open(sys.argv[1]); time.sleep(60)", one + "/a")
+        defer { late.terminate() }
+        #expect(!scanner.scan(roots: [one]).contains { $0.process.pid == late.processIdentifier })
+        usleep(300_000); _ = scanner.scan(roots: [one]); sleep(2)
+        #expect(scanner.scan(roots: [one]).contains { $0.process.pid == late.processIdentifier })
+        holder.terminate(); holder.waitUntilExit()
+        #expect(held(scanner.scan(roots: [one, two])).isEmpty)
     }
 
     @Test func aProcessThatEndsDuringTheLookIsNotAStranger() {
@@ -237,15 +272,16 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
         for n in 0..<3000 { try Data(count: 20_000).write(to: folder.appendingPathComponent("\(n).jpg")) }
         let (watcher, heard, _) = watching(folder)
         defer { watcher.watch([]) }
-        let started = Date()
-        let harvester = try python("""
+        let harvester = try begun("""
             import os,sys,hashlib,time
+            print('go',flush=True)
             end=time.time()+3
             while time.time()<end:
                 for n in os.listdir(sys.argv[1]):
                     with open(os.path.join(sys.argv[1],n),'rb') as f: hashlib.sha256(f.read()).digest()
                     if time.time()>end: break
             """, folder.path)
+        let started = Date()
         let caught = heard.wait(4) { $0.contains { $0.pids.contains(harvester.processIdentifier) } }
         print("harvester caught:", caught, "after", Date().timeIntervalSince(started), "s")
         harvester.waitUntilExit()
