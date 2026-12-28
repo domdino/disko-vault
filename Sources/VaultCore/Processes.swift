@@ -78,7 +78,15 @@ public final class AppIdentifier {
     /// The outermost app a program sits in: a browser's helper is the browser.
     static func bundlePath(_ path: String) -> String? {
         guard let range = path.range(of: ".app/Contents/") else { return nil }
-        return String(path[..<range.lowerBound]) + ".app"
+        let bundle = String(path[..<range.lowerBound]) + ".app"
+        // Python is packed as an app inside a framework. It is still a tool:
+        // allowing it would allow every script there is.
+        return isDeveloperTool(path) || bundle.contains(".framework/") ? nil : bundle
+    }
+
+    /// Something from Apple's developer tools, on their own or inside Xcode.
+    static func isDeveloperTool(_ path: String) -> Bool {
+        path.hasPrefix("/Library/Developer/") || path.contains(".app/Contents/Developer/")
     }
 
     private static func app(pid: Int32, _ path: String) -> AppIdentity? {

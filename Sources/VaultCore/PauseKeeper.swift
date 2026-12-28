@@ -61,6 +61,6 @@ public final class PauseKeeper: @unchecked Sendable {
     public static func mayPause(_ app: AppIdentity, tool: String?) -> Bool {
         if app.isUnseen || app.key.hasSuffix(":media.disko.vault") { return false }
         guard app.isApple else { return true }
-        return tool != nil || ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"].contains { app.path.hasPrefix($0) }
+        return tool != nil || AppIdentifier.isDeveloperTool(app.path) || ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"].contains { app.path.hasPrefix($0) }
     }
 }

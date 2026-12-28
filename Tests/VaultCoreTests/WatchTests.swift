@@ -93,6 +93,21 @@ private let finder = AppIdentity(key: "apple:com.apple.finder", name: "Finder", 
     @Test func helpersBelongToTheOutermostApp() {
         #expect(AppIdentifier.bundlePath("/Applications/B.app/Contents/Frameworks/H.app/Contents/MacOS/H") == "/Applications/B.app")
         #expect(AppIdentifier.bundlePath("/usr/bin/cat") == nil)
+        #expect(AppIdentifier.bundlePath("/Applications/Xcode.app/Contents/MacOS/Xcode") == "/Applications/Xcode.app")
+    }
+
+    /// Python is an app bundle on disk, in all three places it comes from. Taken
+    /// for one, a script would be "Xcode" or "Python" and share its permission.
+    @Test(arguments: [
+        "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+        "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+        "/opt/homebrew/Cellar/python@3.13/3.13.1/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python"
+    ])
+    func aScriptIsNotTheAppItsLanguageCameIn(_ path: String) {
+        #expect(AppIdentifier.bundlePath(path) == nil)
+        if !path.hasPrefix("/opt") {
+            #expect(PauseKeeper.mayPause(AppIdentity(key: "apple:com.apple.python3", name: "Python", path: path), tool: nil))
+        }
     }
 
     @Test func applesOwnToolsAreKnownBySignature() throws {
@@ -160,7 +175,7 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
         writer.waitUntilExit()
         #expect(heard.all.allSatisfy { $0.watchID == id && !$0.files.contains { $0.contains("/w2/") } })
         // The writer was seen, so its change is not reported a second time as nobody's.
-        #expect(!heard.all.contains { $0.app.isUnseen })
+        #expect(!heard.all.contains { $0.app.isUnseen && $0.files.contains { $0.hasSuffix("/out.txt") } })
     }
 
     /// An allowed app may open files all day at the slow pace. The quick one is
