@@ -178,6 +178,30 @@ private func python(_ code: String, _ arguments: String...) throws -> Process {
         #expect(!heard.all.contains { $0.app.isUnseen && $0.files.contains { $0.hasSuffix("/out.txt") } })
     }
 
+    /// macOS often tells of a change before the next look. The app that made it
+    /// is still writing then, so it is named, and nobody else is blamed.
+    @Test func aWriterIsNotAlsoReportedAsNobody() throws {
+        let scratch = try Scratch()
+        let worlds = try (0..<10).map { watching(try scratch.folder("n\($0)", files: [:])) }
+        defer { worlds.forEach { $0.0.watch([]) } }
+        let writers = try (0..<10).map { n in
+            usleep(50_000)   // so they fall all over the half second between looks
+            return try python("import sys,time; f=open(sys.argv[1],'w'); time.sleep(2)", scratch.url.appendingPathComponent("n\(n)/out.txt").path)
+        }
+        writers.forEach { $0.waitUntilExit() }
+        for (_, heard, _) in worlds {
+            #expect(heard.all.contains { !$0.app.isUnseen && $0.access == .write })
+            #expect(!heard.all.contains { $0.app.isUnseen })
+        }
+    }
+
+    @Test func aProcessThatEndsDuringTheLookIsNotAStranger() {
+        let known = OpenFile(process: ProcessRef(pid: 7, started: 5), path: "/w/a", access: .write)
+        let ended = OpenFile(process: ProcessRef(pid: 7, started: 0), path: "/w/a", access: .write)
+        let other = OpenFile(process: ProcessRef(pid: 8, started: 0), path: "/w/a", access: .write)
+        #expect(AccessWatcher.new([ended, other], since: [known]) == [other])
+    }
+
     /// An allowed app may open files all day at the slow pace. The quick one is
     /// for an app that has no rule, or breaks the one it has.
     @Test func onlyAnAppThatIsNotAllowedQuickensThePace() throws {

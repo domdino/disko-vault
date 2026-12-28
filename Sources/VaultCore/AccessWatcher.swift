@@ -154,13 +154,21 @@ public final class AccessWatcher: @unchecked Sendable {
     private func look() {
         let now = Date()
         let open = scanner.scan(roots: roots.map(\.path))
-        let new = open.subtracting(before)
+        let new = Self.new(open, since: before)
         before = open
         for root in roots where open.contains(where: { $0.access.contains(.write) && covers(root.path, $0.path) }) {
             lastWriter[root.watch.id] = now
         }
         if !new.isEmpty, tell(new, now) { lastAlarm = now }
         schedule(every: now.timeIntervalSince(lastAlarm) < Self.staysBusyFor ? Self.busy : Self.calm)
+    }
+
+    /// A process that ended during the look has lost its start time. It is still
+    /// the one seen before, not another that nobody can name.
+    static func new(_ open: Set<OpenFile>, since before: Set<OpenFile>) -> Set<OpenFile> {
+        open.subtracting(before).filter { file in
+            file.process.started != 0 || !before.contains { $0.process.pid == file.process.pid && $0.path == file.path }
+        }
     }
 
     private struct Visit: Hashable { let watch: UUID; let found: AppIdentifier.Found }
@@ -193,8 +201,12 @@ public final class AccessWatcher: @unchecked Sendable {
     var isBusy: Bool { queue.sync { interval == Self.busy } }
 
     private func changed(_ paths: [String]) {
-        let now = Date()
         let paths = paths.filter { !ChangeStream.isBookkeeping($0) }
+        guard paths.contains(where: { path in roots.contains { covers($0.path, path) } }) else { return }
+        // The news can come before the next look. An app still writing is then
+        // named, instead of being reported as one nobody saw.
+        look()
+        let now = Date()
         for root in roots {
             let here = Set(paths.filter { covers(root.path, $0) })
             // Changes arrive about a second late; an app seen writing explains them.
